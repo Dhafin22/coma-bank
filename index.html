@@ -9715,6 +9715,7 @@ const PROFILE_PHOTO_BUCKET = 'profile-photos';
 const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 let profilePhotoBlob = null;
 let profilePhotoObjectUrl = '';
+let profilePhotoLoadToken = 0;
 let profilePhotoCropSession = null;
 let profilePhotoCropOverlay = null;
 
@@ -9732,30 +9733,39 @@ function replaceProfilePhotoObjectUrl(blob) {
 
 async function loadProfilePhotoFromStorage() {
     const uid = String(ACTIVE_SUPABASE_USER_ID || '');
+    const loadToken = ++profilePhotoLoadToken;
     if (!uid) {
         replaceProfilePhotoObjectUrl(null);
         return false;
     }
 
-    // Kosongkan foto akun sebelumnya sebelum mengambil file milik UID baru.
+    // Hapus foto sebelumnya. Token mencegah request akun lama menimpa foto akun baru
+    // jika pengguna berpindah akun ketika proses download masih berjalan.
     replaceProfilePhotoObjectUrl(null);
     try {
         const client = requireComaSupabase();
         const { data, error } = await client.storage.from(PROFILE_PHOTO_BUCKET)
             .download(getProfilePhotoStoragePath(uid));
+
+        // Abaikan hasil request yang sudah kedaluwarsa atau berasal dari UID lain.
+        if (loadToken !== profilePhotoLoadToken || String(ACTIVE_SUPABASE_USER_ID || '') !== uid) return false;
         if (error) {
-            // Foto belum pernah diunggah bukan kondisi fatal dan tidak boleh menghambat login.
             const message = String(error.message || '').toLowerCase();
-            if (/not found|object.*not.*found|404/.test(message)) return false;
+            const errorCode = String(error.name || error.statusCode || error.status || '').toLowerCase();
+            if (/not found|object.*not.*found|404/.test(message) || /notfound|404/.test(errorCode)) return false;
             throw error;
         }
         if (!(data instanceof Blob)) throw new Error('Supabase tidak mengembalikan file foto yang valid.');
         replaceProfilePhotoObjectUrl(data);
-        if (STATE?.user) STATE.user.avatarPath = getProfilePhotoStoragePath(uid);
+        if (STATE?.user && String(STATE.user.supabaseUserId || STATE.user.id || '') === uid) {
+            STATE.user.avatarPath = getProfilePhotoStoragePath(uid);
+        }
         return true;
     } catch (error) {
-        console.warn('Foto profil cloud belum dapat dimuat:', error);
-        replaceProfilePhotoObjectUrl(null);
+        if (loadToken === profilePhotoLoadToken && String(ACTIVE_SUPABASE_USER_ID || '') === uid) {
+            console.warn('Foto profil cloud belum dapat dimuat:', error);
+            replaceProfilePhotoObjectUrl(null);
+        }
         return false;
     }
 }
