@@ -8496,13 +8496,86 @@ button:focus-visible,[role="button"]:focus-visible,input:focus-visible,select:fo
 // ============================================================
 const COMA_SUPABASE_URL = 'https://kutjlhunypgmgqwchqdg.supabase.co';
 const COMA_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_kGl7_L-qyXjBmtjJMlv6TQ_BJ_zV1r0';
+const COMA_AUTH_REMEMBER_KEY = 'coma_bank_remember_auth_v1';
+const COMA_SUPABASE_AUTH_STORAGE_KEY = 'sb-kutjlhunypgmgqwchqdg-auth-token';
+
+// Default: sesi hanya hidup selama dokumen aplikasi masih terbuka.
+// Checkbox "Ingat saya" mengaktifkan penyimpanan token secara eksplisit di perangkat.
+let comaRememberAuthSession = (() => {
+    try { return localStorage.getItem(COMA_AUTH_REMEMBER_KEY) === '1'; }
+    catch (error) { return false; }
+})();
+const comaMemoryAuthStorage = new Map();
+
+function setComaRememberAuthSession(remember) {
+    comaRememberAuthSession = Boolean(remember);
+    try {
+        if (comaRememberAuthSession) {
+            localStorage.setItem(COMA_AUTH_REMEMBER_KEY, '1');
+        } else {
+            localStorage.removeItem(COMA_AUTH_REMEMBER_KEY);
+            localStorage.removeItem(COMA_SUPABASE_AUTH_STORAGE_KEY);
+            comaMemoryAuthStorage.delete(COMA_SUPABASE_AUTH_STORAGE_KEY);
+        }
+    } catch (error) {
+        console.warn('Preferensi sesi tidak dapat disimpan:', error);
+        // Gagal menyimpan preferensi tidak boleh membuat sesi menetap tanpa izin.
+        comaRememberAuthSession = false;
+        comaMemoryAuthStorage.delete(COMA_SUPABASE_AUTH_STORAGE_KEY);
+    }
+}
+
+// Supabase membutuhkan storage adapter. Saat "Ingat saya" tidak dicentang,
+// token hanya berada di Map dalam memori sehingga hilang ketika halaman ditutup,
+// aplikasi dihentikan, atau halaman dimuat ulang.
+const COMA_AUTH_STORAGE = {
+    async getItem(key) {
+        if (comaRememberAuthSession) {
+            try { return localStorage.getItem(key); }
+            catch (error) { console.warn('Sesi persisten tidak dapat dibaca:', error); }
+        }
+        return comaMemoryAuthStorage.get(key) ?? null;
+    },
+    async setItem(key, value) {
+        if (comaRememberAuthSession) {
+            try {
+                localStorage.setItem(key, value);
+                return;
+            } catch (error) {
+                console.warn('Sesi persisten gagal disimpan; beralih ke sesi sementara:', error);
+                comaRememberAuthSession = false;
+                try { localStorage.removeItem(COMA_AUTH_REMEMBER_KEY); } catch (_) {}
+            }
+        }
+        comaMemoryAuthStorage.set(key, value);
+    },
+    async removeItem(key) {
+        comaMemoryAuthStorage.delete(key);
+        try { localStorage.removeItem(key); } catch (error) {
+            console.warn('Token sesi lokal tidak dapat dibersihkan:', error);
+        }
+    }
+};
+
+// Hapus token lama dari versi sebelumnya apabila pengguna tidak memilih "Ingat saya".
+if (!comaRememberAuthSession) {
+    try { localStorage.removeItem(COMA_SUPABASE_AUTH_STORAGE_KEY); } catch (error) {}
+}
+
 let comaSupabaseClient = null;
 try {
     if (window.supabase?.createClient) {
         comaSupabaseClient = window.supabase.createClient(
             COMA_SUPABASE_URL,
             COMA_SUPABASE_PUBLISHABLE_KEY,
-            { auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true } }
+            {
+                auth: {
+                    autoRefreshToken: true,
+                    persistSession: true,
+                    detectSessionInUrl: true,
+                    storage: COMA_AUTH_STORAGE
+                }
+            }
         );
     }
 } catch (error) {
@@ -8558,7 +8631,7 @@ async function applyComaAuthUser(authUser, profile) {
     STATE.onboardingDone = true;
     STATE.demoAccounts = STATE.demoAccounts?.length ? STATE.demoAccounts : createDemoAccounts();
     STATE.settings = STATE.settings || {};
-    STATE.settings.rememberMe = true;
+    STATE.settings.rememberMe = Boolean(comaRememberAuthSession);
     STATE.loggedIn = true;
     if (!(await persistStateSafely())) throw new Error('Sesi berhasil, tetapi profil lokal gagal disimpan. Periksa penyimpanan browser.');
 }
@@ -10243,7 +10316,31 @@ window.addEventListener('storage', event => {
     if (event.key !== STORAGE_KEY || !event.newValue || isProcessing || stateConflictRecoveryPending) return;
     scheduleStateConflictRecovery();
 });
-window.addEventListener('pagehide', () => { if (STATE) saveState(); });
+window.addEventListener('pagehide', () => {
+    if (!STATE) return;
+    // Tanpa pilihan "Ingat saya", tutup sesi sebelum halaman ditinggalkan.
+    // Ini juga melindungi navigasi keluar dari GitHub Pages dan pemuatan ulang.
+    if (!comaRememberAuthSession) {
+        STATE.loggedIn = false;
+        if (STATE.settings) STATE.settings.rememberMe = false;
+        comaMemoryAuthStorage.clear();
+    }
+    saveState();
+});
+window.addEventListener('pageshow', event => {
+    // Browser dapat memulihkan halaman dari back-forward cache tanpa reload penuh.
+    if (!event.persisted || comaRememberAuthSession || !STATE) return;
+    STATE.loggedIn = false;
+    if (STATE.settings) STATE.settings.rememberMe = false;
+    comaMemoryAuthStorage.clear();
+    if (comaSupabaseClient) {
+        comaSupabaseClient.auth.signOut({scope:'local'}).catch(error => {
+            console.warn('Pembersihan sesi saat halaman dipulihkan gagal:', error);
+        });
+    }
+    if ($('#mainContent')) $('#mainContent').style.display = 'flex';
+    if (typeof navigateRoot === 'function') navigateRoot('login');
+});
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && STATE) saveState();
 });
@@ -13199,7 +13296,7 @@ function loginFormHTML() {
                 <div class="field-error" id="err_loginPass"></div>
             </div>
             <div class="auth-options">
-                <label><input type="checkbox" id="rememberMe"> <span>Ingat saya</span></label>
+                <label><input type="checkbox" id="rememberMe"> <span>Ingat saya di perangkat ini</span></label>
                 <button type="button" class="btn-ghost" id="forgotBtn">Lupa Password?</button>
             </div>
             <button type="submit" class="btn btn-primary btn-block auth-submit" id="loginSubmit">
@@ -13519,6 +13616,9 @@ async function doLogin() {
         }
         showLoading('Menghubungkan ke Supabase...');
         loadingShown = true;
+        // Pilihan pengguna ditetapkan sebelum Supabase menyimpan token hasil login.
+        const rememberSession = Boolean($('#rememberMe')?.checked);
+        setComaRememberAuthSession(rememberSession);
         const client = requireComaSupabase();
         const { data, error } = await client.auth.signInWithPassword({
             email: identifier.trim().toLowerCase(), password
@@ -13527,7 +13627,7 @@ async function doLogin() {
         if (!data?.user) throw new Error('Supabase tidak mengembalikan data pengguna.');
         const profile = await getComaProfile(data.user);
         await applyComaAuthUser(data.user, profile);
-        STATE.settings.rememberMe = Boolean($('#rememberMe')?.checked);
+        STATE.settings.rememberMe = rememberSession;
         if (!(await persistStateSafely())) throw new Error('Sesi gagal disimpan pada perangkat ini.');
         hideLoading(); loadingShown = false;
         const firstName = String(STATE.user.fullName || 'Pengguna').trim().split(/\s+/)[0] || 'Pengguna';
@@ -13601,6 +13701,7 @@ async function completeComaPasswordRecovery() {
         closeSheet();
         toast('Password Supabase berhasil diperbarui.','success',5000);
         await client.auth.signOut();
+        setComaRememberAuthSession(false);
         STATE.loggedIn = false;
         if (STATE.settings) STATE.settings.rememberMe = false;
         await persistStateSafely();
@@ -18332,6 +18433,7 @@ document.addEventListener('click', async (e) => {
             if (confirmButton) { confirmButton.disabled = true; confirmButton.textContent = 'Keluar...'; }
             try { if (comaSupabaseClient) { const { error } = await comaSupabaseClient.auth.signOut(); if (error) throw error; } }
             catch (error) { console.error('Supabase signOut gagal:', error); toast('Gagal mengakhiri sesi online. Coba kembali.','error'); if (confirmButton) { confirmButton.disabled = false; confirmButton.textContent = 'Keluar'; } return; }
+            setComaRememberAuthSession(false);
             STATE.loggedIn = false; STATE.settings.rememberMe = false; await persistStateSafely(); closeSheet(); navigateRoot('login');
         }); }, 60);
         return;
