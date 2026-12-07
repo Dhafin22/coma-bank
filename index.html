@@ -8488,7 +8488,81 @@ button:focus-visible,[role="button"]:focus-visible,input:focus-visible,select:fo
     </div>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js" crossorigin="anonymous"></script>
 <script>
+// ============================================================
+// SUPABASE AUTH — COMA BANK
+// Publishable key aman berada di browser; keamanan tabel wajib memakai RLS.
+// ============================================================
+const COMA_SUPABASE_URL = 'https://kutjlhunypgmgqwchqdg.supabase.co';
+const COMA_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_kGl7_L-qyXjBmtjJMlv6TQ_BJ_zV1r0';
+let comaSupabaseClient = null;
+try {
+    if (window.supabase?.createClient) {
+        comaSupabaseClient = window.supabase.createClient(
+            COMA_SUPABASE_URL,
+            COMA_SUPABASE_PUBLISHABLE_KEY,
+            { auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true } }
+        );
+    }
+} catch (error) {
+    console.error('Supabase gagal diinisialisasi:', error);
+}
+function requireComaSupabase() {
+    if (!comaSupabaseClient) throw new Error('Library Supabase belum termuat. Periksa koneksi internet lalu muat ulang aplikasi.');
+    return comaSupabaseClient;
+}
+async function getComaProfile(authUser) {
+    const client = requireComaSupabase();
+    const { data, error } = await client.from('profiles')
+        .select('id, full_name, username, phone, dob, address, created_at')
+        .eq('id', authUser.id).maybeSingle();
+    if (error) throw new Error('Gagal membaca profil Supabase: ' + error.message);
+    if (!data) throw new Error('Profil belum ditemukan. Jalankan SQL setup COMA BANK di Supabase terlebih dahulu.');
+    return data;
+}
+async function applyComaAuthUser(authUser, profile) {
+    if (!authUser?.id || !authUser.email) throw new Error('Data pengguna Supabase tidak lengkap.');
+    const isSameLocalUser = Boolean(
+        STATE?.user && (STATE.user.supabaseUserId === authUser.id || STATE.user.id === authUser.id)
+    );
+    if (!isSameLocalUser) {
+        const previousRevision = Math.max(0, Number(STATE?._rev) || 0);
+        STATE = createDefaultState();
+        STATE._rev = previousRevision;
+        STATE.onboardingDone = true;
+        STATE.demoAccounts = createDemoAccounts();
+        STATE.accounts = [];
+    }
+    const metadata = authUser.user_metadata || {};
+    STATE.user = {
+        ...(isSameLocalUser ? STATE.user : {}),
+        id: authUser.id,
+        supabaseUserId: authUser.id,
+        fullName: profile.full_name || metadata.full_name || 'Pengguna COMA BANK',
+        username: profile.username || metadata.username || '',
+        phone: profile.phone || metadata.phone || '',
+        email: authUser.email,
+        dob: profile.dob || metadata.dob || '',
+        address: profile.address || metadata.address || '',
+        // Password tidak pernah disalin ke STATE atau tabel profil.
+        userSalt: null, passHash: null,
+        pinAttempts: Number(STATE.user?.pinAttempts) || 0,
+        pinLocked: Boolean(STATE.user?.pinLocked)
+    };
+    if (!isSameLocalUser || !Array.isArray(STATE.accounts) || !STATE.accounts.length) {
+        STATE.accounts = [];
+        const main = createAccount('Tabungan Utama', true);
+        main.balance = 25000000; // Saldo simulasi lokal, bukan saldo bank nyata.
+    }
+    STATE.onboardingDone = true;
+    STATE.demoAccounts = STATE.demoAccounts?.length ? STATE.demoAccounts : createDemoAccounts();
+    STATE.settings = STATE.settings || {};
+    STATE.settings.rememberMe = true;
+    STATE.loggedIn = true;
+    if (!(await persistStateSafely())) throw new Error('Sesi berhasil, tetapi profil lokal gagal disimpan. Periksa penyimpanan browser.');
+}
+
 /* ============================================================
    COMA BANK — Single File Simulation App
    All data is virtual. Not a real bank.
@@ -11664,20 +11738,32 @@ async function init() {
     try { await loadProfilePhotoFromStorage(); }
     catch (error) { console.warn('Foto profil lokal belum dapat dipulihkan:', error); }
     STATE.demoAccounts = STATE.demoAccounts?.length ? STATE.demoAccounts : createDemoAccounts();
-    const restoreSession = Boolean(STATE.loggedIn && STATE.settings?.rememberMe && STATE.user?.pinHash && !STATE.user?.pinLocked);
+    let remoteSessionActive = false;
+    try {
+        const client = requireComaSupabase();
+        const { data: sessionData, error: sessionError } = await client.auth.getSession();
+        if (sessionError) throw sessionError;
+        if (sessionData?.session?.user) {
+            const profile = await getComaProfile(sessionData.session.user);
+            await applyComaAuthUser(sessionData.session.user, profile);
+            remoteSessionActive = true;
+        }
+    } catch (error) {
+        console.warn('Sesi Supabase belum dapat dipulihkan:', error);
+        STATE.loggedIn = false;
+    }
+    const restoreSession = Boolean(remoteSessionActive && STATE.user && !STATE.user.pinLocked);
     STATE.loggedIn = restoreSession;
     checkDepositMaturities();
     saveState();
     setTimeout(() => {
         $('#splash').classList.add('hide');
-        // Onboarding hanya ditampilkan ketika belum ada akun pada perangkat ini.
-        // Akun yang sudah terdaftar langsung diarahkan ke login atau sesi aktif.
         showOnboardingIfNeeded(() => {
-            navigateRoot(restoreSession ? 'dashboard' : 'login');
+            navigateRoot(restoreSession ? (STATE.user.pinHash ? 'dashboard' : 'setup_pin') : 'login');
+            if (window.location.hash.includes('type=recovery')) setTimeout(openComaPasswordRecoverySheet, 250);
         });
     }, 650);
-    // Autentikasi dan pemulihan sesi bersifat lokal; fitur pasar mengambil data
-    // hanya ketika halaman Crypto benar-benar dibuka.
+    // Identitas akun dan sesi dikelola Supabase Auth; saldo/transaksi tetap simulasi lokal.
 }
 
 function showOnboardingIfNeeded(cb) {
@@ -13081,7 +13167,7 @@ PAGES.login = () => `
         <div id="authForm" class="auth-form-area">
             ${loginFormHTML()}
         </div>
-        <p class="auth-legal">Aplikasi simulasi lokal. Saldo dan transaksi hanya virtual.<br>Jangan gunakan password/PIN atau data pribadi asli. Bukan bank sungguhan.</p>
+        <p class="auth-legal">Akun dikelola secara online melalui Supabase.<br>Saldo dan transaksi tetap simulasi virtual, bukan layanan bank sungguhan.</p>
     </div>
 `;
 function loginFormHTML() {
@@ -13090,11 +13176,11 @@ function loginFormHTML() {
             <div class="field auth-field">
                 <label class="auth-field-label" for="loginId">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 7 9-7"/></svg>
-                    Username atau Email
+                    Email
                 </label>
                 <div class="input-wrap">
                     <span class="auth-input-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 7 9-7"/></svg></span>
-                    <input class="input auth-input" id="loginId" placeholder="Masukkan username atau email" autocomplete="username" aria-label="Username atau Email">
+                    <input class="input auth-input" id="loginId" type="email" placeholder="Masukkan email terdaftar" autocomplete="email" aria-label="Email">
                 </div>
                 <div class="field-error" id="err_loginId"></div>
             </div>
@@ -13422,68 +13508,38 @@ async function doLogin() {
     if (loginButton) loginButton.disabled = true;
     let loadingShown = false;
     try {
-        const waitMs = authCooldownRemaining();
-        if (waitMs > 0) {
-            toast(`Terlalu banyak percobaan. Coba lagi dalam ${Math.ceil(waitMs/1000)} detik.`, 'warn', 4000);
-            return;
-        }
-        const id = normalizeAuthIdentifier($('#loginId')?.value || '');
-        const pass = $('#loginPass')?.value ?? '';
-        let valid = true;
+        const identifier = String($('#loginId')?.value || '').trim();
+        const password = $('#loginPass')?.value ?? '';
         clearErr('err_loginId'); clearErr('err_loginPass');
-        if (!id) { showErr('err_loginId','Username/email wajib diisi'); valid = false; }
-        if (!pass) { showErr('err_loginPass','Password wajib diisi'); valid = false; }
-        if (!valid) return;
-        if (!STATE?.user || typeof STATE.user !== 'object') {
-            toast('Anda belum membuat akun. Silakan daftar terlebih dahulu.','error');
+        if (!identifier) { showErr('err_loginId','Email wajib diisi'); return; }
+        if (!password) { showErr('err_loginPass','Password wajib diisi'); return; }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier)) {
+            showErr('err_loginId','Gunakan alamat email yang terdaftar. Login dengan username belum diaktifkan.');
             return;
         }
-
-        const usernameMatches = normalizeAuthIdentifier(STATE.user.username) === id;
-        const emailMatches = normalizeAuthIdentifier(STATE.user.email) === id;
-        if (!usernameMatches && !emailMatches) {
-            await recordAuthFailure();
-            toast('Username/email atau password salah','error');
-            return;
-        }
-        if (!STATE.user.userSalt || !STATE.user.passHash) {
-            toast('Data keamanan akun tidak lengkap. Buat akun kembali pada perangkat ini.','error',4500);
-            return;
-        }
-
-        showLoading('Memverifikasi akun...');
+        showLoading('Menghubungkan ke Supabase...');
         loadingShown = true;
-        const passwordMatches = await verifyPasswordHash(pass);
-        if (!passwordMatches) {
-            await recordAuthFailure();
-            toast('Username/email atau password salah','error');
-            return;
-        }
-
-        // Reset percobaan gagal dan buat sesi dalam satu snapshot atomik.
-        // Ini menghindari dua penyimpanan berurutan yang sebelumnya dapat
-        // membuat revisi state saling bertabrakan pada perangkat tertentu.
-        const stateBeforeSession = JSON.stringify(STATE);
-        STATE.user.authFailedAttempts = 0;
-        STATE.user.authCooldownUntil = 0;
-        STATE.loggedIn = true;
-        STATE.settings = STATE.settings || {};
+        const client = requireComaSupabase();
+        const { data, error } = await client.auth.signInWithPassword({
+            email: identifier.trim().toLowerCase(), password
+        });
+        if (error) throw error;
+        if (!data?.user) throw new Error('Supabase tidak mengembalikan data pengguna.');
+        const profile = await getComaProfile(data.user);
+        await applyComaAuthUser(data.user, profile);
         STATE.settings.rememberMe = Boolean($('#rememberMe')?.checked);
-        if (!(await persistStateSafely())) {
-            restoreStateSnapshot(stateBeforeSession);
-            toast('Sesi gagal disimpan. Periksa penyimpanan browser, lalu coba kembali.','error',4500);
-            return;
-        }
-
-        hideLoading();
-        loadingShown = false;
-        const firstName = String(STATE.user.fullName || STATE.user.username || 'Pengguna').trim().split(/\s+/)[0] || 'Pengguna';
+        if (!(await persistStateSafely())) throw new Error('Sesi gagal disimpan pada perangkat ini.');
+        hideLoading(); loadingShown = false;
+        const firstName = String(STATE.user.fullName || 'Pengguna').trim().split(/\s+/)[0] || 'Pengguna';
         toast('Selamat datang, ' + firstName + '!','success');
-        if (!STATE.user.pinHash) navigate('setup_pin');
+        if (!STATE.user.pinHash) navigateRoot('setup_pin');
         else enterApp('dashboard');
     } catch (error) {
-        console.error('Login COMA BANK gagal diproses:',error);
-        toast('Login tidak dapat diproses pada browser ini. Muat ulang halaman dan coba kembali.','error',4500);
+        console.error('Login Supabase COMA BANK gagal:', error);
+        const message = /Email not confirmed/i.test(error?.message || '')
+            ? 'Email belum diverifikasi. Buka tautan konfirmasi yang dikirim ke email kamu.'
+            : (error?.message || 'Login gagal. Periksa email, password, dan konfigurasi Supabase.');
+        toast(message,'error',5500);
     } finally {
         if (loadingShown) hideLoading();
         const activeButton = $('#loginSubmit');
@@ -13493,141 +13549,72 @@ async function doLogin() {
 
 /* ---------- FORGOT PASSWORD ---------- */
 function openForgotPasswordSheet() {
-    if (!STATE?.user) {
-        openSheet(`
-            <div style="width:54px;height:54px;border-radius:17px;background:#EEF4FF;color:var(--electric);display:flex;align-items:center;justify-content:center;margin:0 0 14px;">
-                <svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.6 2.6 0 015 1c0 1.8-2.5 2.2-2.5 4"/><path d="M12 17.5h.01"/></svg>
-            </div>
-            <div class="sheet-title">Anda belum membuat akun</div>
-            <p class="sheet-sub">Belum ada akun COMA BANK yang tersimpan di perangkat ini. Buat akun terlebih dahulu sebelum menggunakan fitur lupa password.</p>
-            <div class="sheet-actions">
-                <button type="button" class="btn btn-secondary" id="forgotCloseBtn">Nanti</button>
-                <button type="button" class="btn btn-primary" id="forgotGoRegister">Buat Akun</button>
-            </div>
-        `);
-        return;
-    }
-
-    if (!STATE.user.pinHash) {
-        openSheet(`
-            <div class="sheet-title">PIN aplikasi belum dibuat</div>
-            <p class="sheet-sub">Reset password harus dikonfirmasi menggunakan PIN aplikasi. Akun ini belum memiliki PIN. Masuk menggunakan password yang masih diingat untuk menyelesaikan pembuatan PIN terlebih dahulu.</p>
-            <button type="button" class="btn btn-primary btn-block" id="forgotCloseBtn">Mengerti</button>
-        `);
-        return;
-    }
-
+    const email = String(STATE?.user?.email || '').trim();
     openSheet(`
-        <div style="width:48px;height:48px;border-radius:15px;background:#EEF4FF;color:var(--electric);display:flex;align-items:center;justify-content:center;margin:0 0 13px;">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="10" width="18" height="11" rx="2"/><path d="M7 10V7a5 5 0 0110 0v3"/><path d="M12 14v3"/></svg>
-        </div>
-        <div class="sheet-title">Atur Ulang Password</div>
-        <p class="sheet-sub">Silakan buat password baru dan masukkan kembali password tersebut untuk konfirmasi. Pastikan kedua password yang Anda masukkan sesuai agar perubahan dapat disimpan.</p>
-        <div class="field">
-            <label for="forgotNewPass">Password Baru</label>
-            <input class="input" id="forgotNewPass" type="password" autocomplete="new-password" maxlength="72" placeholder="Minimal 10 karakter, huruf & angka">
-            <div class="field-error" id="err_forgotNewPass"></div>
-        </div>
-        <div class="field">
-            <label for="forgotConfirmPass">Konfirmasi Password Baru</label>
-            <input class="input" id="forgotConfirmPass" type="password" autocomplete="new-password" maxlength="72" placeholder="Ulangi password baru">
-            <div class="field-error" id="err_forgotConfirmPass"></div>
-        </div>
-        <div style="padding:11px 12px;border-radius:12px;background:#F3F6FB;color:var(--text-sec);font-size:11px;line-height:1.55;margin-top:2px;">
-            <b style="color:var(--navy);">Verifikasi keamanan</b><br>Perubahan hanya disimpan setelah PIN 6 digit yang benar dimasukkan.
-        </div>
-        <button type="button" class="btn btn-primary btn-block" id="forgotResetSubmit" style="margin-top:18px;">Lanjutkan</button>
+        <div class="sheet-title">Pulihkan Password</div>
+        <p class="sheet-sub">Supabase akan mengirim tautan pemulihan password ke email akun kamu.</p>
+        <div class="field"><label for="forgotResetEmail">Email akun</label><input class="input" id="forgotResetEmail" type="email" autocomplete="email" placeholder="nama@email.com" value="${esc(email)}"></div>
+        <button type="button" class="btn btn-primary btn-block" id="forgotResetSubmit">Kirim Tautan Pemulihan</button>
     `);
 }
 
 async function submitForgotPassword() {
-    if (!STATE?.user) {
-        openForgotPasswordSheet();
-        return;
-    }
-    const newPass = $('#forgotNewPass')?.value || '';
-    const confirmPass = $('#forgotConfirmPass')?.value || '';
-    clearErr('err_forgotNewPass');
-    clearErr('err_forgotConfirmPass');
-
-    let valid = true;
-    if (newPass.length < 10 || newPass.length > 72 || !/[A-Za-z]/.test(newPass) || !/\d/.test(newPass)) {
-        showErr('err_forgotNewPass','Gunakan 10–72 karakter dan kombinasi huruf serta angka.');
-        valid = false;
-    }
-    if (newPass !== confirmPass) {
-        showErr('err_forgotConfirmPass','Konfirmasi password tidak cocok.');
-        valid = false;
-    }
-    if (!valid) return;
-
-    const sameAsOld = await verifyPasswordHash(newPass);
-    if (sameAsOld) {
-        showErr('err_forgotNewPass','Gunakan password yang berbeda dari password sebelumnya.');
-        return;
-    }
-    if (!STATE.user.pinHash) {
-        toast('PIN aplikasi belum dibuat. Password tidak dapat direset.','error');
-        return;
-    }
-
-    const submit = $('#forgotResetSubmit');
-    if (submit) { submit.disabled = true; submit.textContent = 'Menunggu verifikasi PIN...'; }
-    closeSheet();
-
+    const email = String($('#forgotResetEmail')?.value || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { toast('Masukkan alamat email yang valid.','error'); return; }
+    const button = $('#forgotResetSubmit');
+    if (button) { button.disabled = true; button.textContent = 'Mengirim...'; }
     try {
-        const pinValid = await requestPin({
-            title: 'Verifikasi Reset Password',
-            sub: 'Masukkan PIN aplikasi untuk mengonfirmasi password baru'
-        });
-        if (!pinValid) {
-            toast('Verifikasi tidak berhasil. Password lama tetap berlaku.','warn');
-            return;
-        }
-
-        showLoading('Memperbarui password...');
-        const previousCredentials = {
-            userSalt: STATE.user.userSalt,
-            passHash: STATE.user.passHash,
-            passwordUpdatedAt: STATE.user.passwordUpdatedAt
-        };
-        const salt = makeSecureSalt('us');
-        STATE.user.userSalt = salt;
-        STATE.user.passHash = await hashPassword(newPass, salt);
-        STATE.user.passwordHashAlgo = PASSWORD_HASH_ALGO;
-        STATE.user.passwordHashIterations = PASSWORD_HASH_ITERATIONS;
-        STATE.user.passwordHashVersion = 3;
-        STATE.user.legacyPasswordMigrationAllowed = false;
-        STATE.user.passwordUpdatedAt = now();
-        STATE.loggedIn = false;
-        STATE.settings.rememberMe = false;
-
-        const localSaved = saveState();
-        const indexedSaved = await appDbWriteQueue;
-        if (!localSaved && !indexedSaved) {
-            STATE.user.userSalt = previousCredentials.userSalt;
-            STATE.user.passHash = previousCredentials.passHash;
-            if (previousCredentials.passwordUpdatedAt === undefined) delete STATE.user.passwordUpdatedAt;
-            else STATE.user.passwordUpdatedAt = previousCredentials.passwordUpdatedAt;
-            hideLoading();
-            saveState();
-            toast('Password gagal disimpan. Data akun tidak diubah.','error',4500);
-            return;
-        }
-
-        hideLoading();
-        const loginPass = $('#loginPass');
-        if (loginPass) loginPass.value = '';
-        toast('Password berhasil diperbarui. Silakan masuk dengan password baru.','success',4500);
-    } catch (err) {
-        hideLoading();
-        console.error('Reset password gagal:', err);
-        toast('Terjadi kendala saat memperbarui password. Coba kembali.','error',4500);
+        const client = requireComaSupabase();
+        const { error } = await client.auth.resetPasswordForEmail(email, { redirectTo: window.location.href.split('#')[0] });
+        if (error) throw error;
+        closeSheet();
+        toast('Jika email terdaftar, tautan pemulihan akan dikirim. Periksa kotak masuk dan spam.','success',6500);
+    } catch (error) {
+        console.error('Permintaan reset password gagal:', error);
+        toast(error?.message || 'Tautan pemulihan gagal dikirim.','error',5000);
+        if (button) { button.disabled = false; button.textContent = 'Kirim Tautan Pemulihan'; }
     }
 }
 
-async function doRegister(replaceExistingAccount = false) {
+function openComaPasswordRecoverySheet() {
+    openSheet(`
+        <div class="sheet-title">Buat Password Baru</div>
+        <p class="sheet-sub">Tautan pemulihan berhasil dibuka. Buat password baru untuk akun COMA BANK kamu.</p>
+        <div class="field"><label for="recoveryNewPassword">Password baru</label><input class="input" id="recoveryNewPassword" type="password" autocomplete="new-password" placeholder="Minimal 10 karakter"></div>
+        <div class="field"><label for="recoveryConfirmPassword">Ulangi password baru</label><input class="input" id="recoveryConfirmPassword" type="password" autocomplete="new-password" placeholder="Ulangi password baru"></div>
+        <button type="button" class="btn btn-primary btn-block" id="completeSupabasePasswordReset">Simpan Password Baru</button>
+    `);
+}
+async function completeComaPasswordRecovery() {
+    const password = $('#recoveryNewPassword')?.value || '';
+    const confirm = $('#recoveryConfirmPassword')?.value || '';
+    if (password.length < 10 || password.length > 72 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+        toast('Password harus 10–72 karakter dan berisi huruf serta angka.','error'); return;
+    }
+    if (password !== confirm) { toast('Konfirmasi password tidak cocok.','error'); return; }
+    const button = $('#completeSupabasePasswordReset');
+    if (button) { button.disabled = true; button.textContent = 'Menyimpan...'; }
+    try {
+        const client = requireComaSupabase();
+        const { error } = await client.auth.updateUser({ password });
+        if (error) throw error;
+        closeSheet();
+        toast('Password Supabase berhasil diperbarui.','success',5000);
+        await client.auth.signOut();
+        STATE.loggedIn = false;
+        if (STATE.settings) STATE.settings.rememberMe = false;
+        await persistStateSafely();
+        navigateRoot('login');
+    } catch (error) {
+        console.error('Penyelesaian pemulihan password gagal:', error);
+        toast(error?.message || 'Password gagal diperbarui. Buka kembali tautan pemulihan dan coba lagi.','error',5500);
+        if (button) { button.disabled = false; button.textContent = 'Simpan Password Baru'; }
+    }
+}
+
+async function doRegister() {
     const registerButton = $('#regSubmit');
+    if (registerButton?.disabled) return;
     if (registerButton) registerButton.disabled = true;
     const name = $('#regName')?.value?.trim() || '';
     const user = $('#regUser')?.value?.trim() || '';
@@ -13639,117 +13626,73 @@ async function doRegister(replaceExistingAccount = false) {
     const pass2 = $('#regPass2')?.value || '';
     let valid = true;
     ['regName','regUser','regPhone','regEmail','regDob','regAddr','regPass','regPass2'].forEach(k=>clearErr('err_'+k));
-    // Baca tanggal lahir sebagai tanggal kalender lokal, bukan mengubahnya ke UTC.
-    // toISOString() dapat menggeser tanggal satu hari di zona waktu UTC+7 dan membuat usia 17 tahun ditolak.
     const dobParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dob);
     const birthYear = dobParts ? Number(dobParts[1]) : NaN;
     const birthMonth = dobParts ? Number(dobParts[2]) : NaN;
     const birthDay = dobParts ? Number(dobParts[3]) : NaN;
     const dobDate = dobParts ? new Date(birthYear, birthMonth - 1, birthDay) : null;
-    const dobCanonical = Boolean(
-        dobDate && Number.isFinite(dobDate.getTime()) &&
-        dobDate.getFullYear() === birthYear &&
-        dobDate.getMonth() === birthMonth - 1 &&
-        dobDate.getDate() === birthDay
-    );
+    const dobCanonical = Boolean(dobDate && Number.isFinite(dobDate.getTime()) && dobDate.getFullYear() === birthYear && dobDate.getMonth() === birthMonth - 1 && dobDate.getDate() === birthDay);
     const today = new Date();
-    const todayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const dobInFuture = dobCanonical && dobDate > todayDate;
     let ageAtToday = dobCanonical ? today.getFullYear() - birthYear : -1;
-    if (dobCanonical && (today.getMonth() < birthMonth - 1 ||
-        (today.getMonth() === birthMonth - 1 && today.getDate() < birthDay))) ageAtToday--;
+    if (dobCanonical && (today.getMonth() < birthMonth - 1 || (today.getMonth() === birthMonth - 1 && today.getDate() < birthDay))) ageAtToday--;
     const emailValid = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/.test(email);
     const commonPasswords = new Set(['password123','password1','12345678','qwerty123','admin123','coma1234','iloveyou1']);
     if (name.length < 2 || name.length > 80) { showErr('err_regName','Nama harus 2–80 karakter'); valid=false; }
     if (!/^[A-Za-z0-9._-]{4,24}$/.test(user)) { showErr('err_regUser','Username 4–24 karakter: huruf, angka, titik, garis bawah, atau tanda hubung'); valid=false; }
     if (!/^08\d{8,11}$/.test(phone)) { showErr('err_regPhone','Format telepon 08xxxxxxxxxx'); valid=false; }
     if (!emailValid || email.length > 254) { showErr('err_regEmail','Email tidak valid'); valid=false; }
-    if (!dobCanonical || dobInFuture || ageAtToday < 13) { showErr('err_regDob','Usia minimal 13 tahun dan tanggal lahir harus valid serta tidak di masa depan'); valid=false; }
+    if (!dobCanonical || dobDate > new Date(today.getFullYear(), today.getMonth(), today.getDate()) || ageAtToday < 13) { showErr('err_regDob','Usia minimal 13 tahun dan tanggal lahir harus valid serta tidak di masa depan'); valid=false; }
     if (addr.length < 5 || addr.length > 200) { showErr('err_regAddr','Alamat harus 5–200 karakter'); valid=false; }
     if (pass.length < 10 || pass.length > 72 || !/[A-Za-z]/.test(pass) || !/\d/.test(pass) || commonPasswords.has(pass.toLowerCase())) { showErr('err_regPass','Gunakan password 10–72 karakter, kombinasi huruf dan angka, dan bukan password umum'); valid=false; }
     if (pass !== pass2) { showErr('err_regPass2','Konfirmasi password tidak cocok'); valid=false; }
     if (!valid) { if (registerButton) registerButton.disabled = false; return; }
 
-    // Satu profil akun simulasi aktif disimpan per browser/perangkat.
-    // Jangan blokir setiap pendaftaran hanya karena STATE.user terisi:
-    // cocokkan identitas lebih dahulu, lalu minta persetujuan sebelum mengganti akun lama.
-    const savedUser = STATE?.user && typeof STATE.user === 'object' ? STATE.user : null;
-    const normalizedUsername = String(user || '').trim().toLocaleLowerCase('id-ID');
-    const normalizedEmail = String(email || '').trim().toLocaleLowerCase('id-ID');
-    const savedUsername = String(savedUser?.username || '').trim().toLocaleLowerCase('id-ID');
-    const savedEmail = String(savedUser?.email || '').trim().toLocaleLowerCase('id-ID');
-    const sameSavedAccount = Boolean(savedUser && (
-        (savedUsername && normalizedUsername === savedUsername) ||
-        (savedEmail && normalizedEmail === savedEmail)
-    ));
+    showLoading('Mendaftarkan akun online...');
+    try {
+        const client = requireComaSupabase();
+        const { data, error } = await client.auth.signUp({
+            email: email.normalize('NFKC').trim().toLowerCase(),
+            password: pass,
+            options: {
+                data: {
+                    full_name: name,
+                    username: user.normalize('NFKC').trim(),
+                    phone,
+                    dob,
+                    address: addr
+                },
+                emailRedirectTo: window.location.href.split('#')[0]
+            }
+        });
+        if (error) throw error;
+        if (!data?.user) throw new Error('Supabase tidak mengembalikan data akun.');
 
-    if (savedUser && !replaceExistingAccount) {
-        if (registerButton) registerButton.disabled = false;
-        if (sameSavedAccount) {
-            toast('Username atau email tersebut sudah terdaftar di perangkat ini. Silakan masuk melalui tab Masuk.','warn',5000);
+        // Pada konfigurasi default, Supabase meminta verifikasi email terlebih dahulu.
+        if (!data.session) {
+            hideLoading();
+            toast('Pendaftaran diterima! Buka email kamu dan tekan tautan verifikasi sebelum login.','success',6500);
+            navigateRoot('login');
+            const loginId = $('#loginId');
+            if (loginId) loginId.value = email;
+            if (registerButton) registerButton.disabled = false;
             return;
         }
-        openSheet(`
-            <div class="sheet-title">Ganti akun pada perangkat ini?</div>
-            <p class="sheet-sub">Perangkat ini masih menyimpan akun simulasi sebelumnya. COMA BANK versi lokal hanya memakai satu akun aktif per perangkat. Jika dilanjutkan, saldo virtual, rekening, transaksi, dan pengaturan akun lama akan diganti dengan akun baru. Tindakan ini tidak dapat dibatalkan.</p>
-            <div class="sheet-actions">
-                <button type="button" class="btn btn-secondary" id="cancelNewRegistration">Batal</button>
-                <button type="button" class="btn btn-danger" id="confirmNewRegistration">Ganti &amp; Daftar</button>
-            </div>
-        `, () => {
-            $('#cancelNewRegistration')?.addEventListener('click', closeSheet);
-            $('#confirmNewRegistration')?.addEventListener('click', () => {
-                const confirmButton = $('#confirmNewRegistration');
-                if (confirmButton) { confirmButton.disabled = true; confirmButton.textContent = 'Memproses...'; }
-                closeSheet();
-                doRegister(true);
-            });
-        });
-        return;
-    }
 
-    // Simpan snapshot akun lama di memori untuk rollback jika pembuatan akun baru gagal.
-    const registrationSnapshot = JSON.stringify(STATE);
-    showLoading('Membuat akun...');
-    try {
-        if (savedUser && replaceExistingAccount) {
-            const previousRevision = Math.max(0, Number(STATE?._rev) || 0);
-            const freshState = createDefaultState();
-            // Lanjutkan nomor revisi agar snapshot baru menggantikan snapshot lama
-            // secara konsisten di localStorage dan IndexedDB.
-            freshState._rev = previousRevision;
-            freshState.onboardingDone = true;
-            freshState.demoAccounts = createDemoAccounts();
-            STATE = freshState;
-        }
-        const userSalt = makeSecureSalt('us');
-        const passHash = await hashPassword(pass, userSalt);
-        STATE.user = {
-            id: uid('USR'),
-            fullName: name, username: user.normalize('NFKC').trim(), phone, email: email.normalize('NFKC').trim(), dob, address: addr,
-            userSalt, passHash, passwordHashAlgo:PASSWORD_HASH_ALGO, passwordHashIterations:PASSWORD_HASH_ITERATIONS, passwordHashVersion:3,
-            pinHash: null, pinSalt: null, pinHashAlgo:null, pinHashIterations:0, legacyPasswordMigrationAllowed:false, legacyPinMigrationAllowed:false, pinAttempts: 0, pinLocked: false,
-            customerId: 'C' + Date.now().toString().slice(-8),
-            createdAt: now()
-        };
-        // Akun sudah dibuat: onboarding dianggap selesai untuk seluruh sesi berikutnya.
-        STATE.onboardingDone = true;
-        STATE.accounts = [];
-        const main = createAccount('Tabungan Utama', true);
-        main.balance = 25000000; // Saldo awal simulasi
-        STATE.loggedIn = true;
-        addNotification('Akun COMA BANK berhasil dibuat', 'Selamat bergabung, ' + name + '! Saldo awal simulasi Anda ' + fmt(25000000), 'success');
-        STATE.demoAccounts = STATE.demoAccounts.length ? STATE.demoAccounts : createDemoAccounts();
-        if (!(await persistStateSafely())) throw new Error('Penyimpanan perangkat tidak tersedia atau data berubah di tab lain');
+        const profile = await getComaProfile(data.user);
+        await applyComaAuthUser(data.user, profile);
         hideLoading();
-        toast('Registrasi berhasil! Silakan buat PIN.','success');
+        toast('Registrasi online berhasil! Silakan buat PIN aplikasi.','success',5000);
         navigateRoot('setup_pin');
-    } catch(e) {
-        restoreStateSnapshot(registrationSnapshot);
+    } catch (error) {
         hideLoading();
+        console.error('Registrasi Supabase COMA BANK gagal:', error);
+        const raw = String(error?.message || '');
+        let message = raw || 'Registrasi gagal. Periksa koneksi dan konfigurasi Supabase.';
+        if (/duplicate key|unique constraint|username/i.test(raw)) message = 'Username sudah digunakan. Silakan pilih username lain.';
+        else if (/Database error saving new user/i.test(raw)) message = 'Pembuatan profil gagal. Pastikan SQL trigger profiles sudah dijalankan di Supabase.';
+        else if (/User already registered/i.test(raw)) message = 'Email tersebut sudah terdaftar. Silakan masuk.';
+        toast(message,'error',6000);
         if (registerButton) registerButton.disabled = false;
-        console.error('Registrasi COMA BANK gagal:', e);
-        toast('Registrasi gagal disimpan. Data akun sebelumnya tetap dipertahankan. Coba lagi setelah memastikan tidak ada tab COMA BANK lain yang sedang aktif.','error',5500);
     }
 }
 
@@ -13809,7 +13752,11 @@ async function submitPinRecovery() {
     if (pin !== confirm) { toast('Konfirmasi PIN tidak cocok','error'); return; }
     const recoveryWaitMs = authCooldownRemaining();
     if (recoveryWaitMs > 0) { toast(`Terlalu banyak percobaan. Coba lagi dalam ${Math.ceil(recoveryWaitMs/1000)} detik.`,'warn',4000); return; }
-    if (!(await verifyPasswordHash(password))) { await recordAuthFailure(); toast('Password akun salah','error'); return; }
+    try {
+        const client = requireComaSupabase();
+        const { error } = await client.auth.signInWithPassword({ email: STATE.user.email, password });
+        if (error) throw error;
+    } catch (error) { await recordAuthFailure(); toast('Password akun salah atau sesi online tidak tersedia','error'); return; }
     await clearAuthFailures();
     const snapshot = JSON.stringify(STATE);
     const salt = makeSecureSalt('ps');
@@ -18380,8 +18327,12 @@ document.addEventListener('click', async (e) => {
     if (t.closest('#logoutBtn')) {
         openSheet(`<div class="sheet-title">Keluar dari Akun?</div><p class="sheet-sub">Anda perlu login kembali untuk mengakses akun.</p>
             <div class="sheet-actions"><button class="btn btn-secondary" onclick="closeSheet()">Batal</button><button class="btn btn-danger" id="confirmLogout">Keluar</button></div>`);
-        setTimeout(()=>{ $('#confirmLogout')?.addEventListener('click',()=>{
-            STATE.loggedIn = false; STATE.settings.rememberMe = false; saveState(); closeSheet(); navigateRoot('login');
+        setTimeout(()=>{ $('#confirmLogout')?.addEventListener('click',async()=>{
+            const confirmButton = $('#confirmLogout');
+            if (confirmButton) { confirmButton.disabled = true; confirmButton.textContent = 'Keluar...'; }
+            try { if (comaSupabaseClient) { const { error } = await comaSupabaseClient.auth.signOut(); if (error) throw error; } }
+            catch (error) { console.error('Supabase signOut gagal:', error); toast('Gagal mengakhiri sesi online. Coba kembali.','error'); if (confirmButton) { confirmButton.disabled = false; confirmButton.textContent = 'Keluar'; } return; }
+            STATE.loggedIn = false; STATE.settings.rememberMe = false; await persistStateSafely(); closeSheet(); navigateRoot('login');
         }); }, 60);
         return;
     }
@@ -19143,9 +19094,21 @@ document.addEventListener('click', async (e) => {
         const nw = $('#chNew').value;
         const nw2 = $('#chNew2').value;
         clearErr('err_chNew'); clearErr('err_chNew2');
-        if (!(await verifyPasswordHash(old))) { toast('Password lama salah','error'); return; }
         if (nw.length < 10 || nw.length > 72 || !/[A-Za-z]/.test(nw) || !/\d/.test(nw)) { showErr('err_chNew','Gunakan 10–72 karakter, huruf & angka'); return; }
         if (nw !== nw2) { showErr('err_chNew2','Konfirmasi tidak cocok'); return; }
+        if (STATE.user?.supabaseUserId) {
+            try {
+                const client = requireComaSupabase();
+                const { error: reauthError } = await client.auth.signInWithPassword({ email: STATE.user.email, password: old });
+                if (reauthError) { toast('Password lama salah','error'); return; }
+                const { error: updateError } = await client.auth.updateUser({ password: nw });
+                if (updateError) throw updateError;
+                toast('Password akun berhasil diperbarui di Supabase.','success');
+                renderPage('settings');
+            } catch (error) { toast(error?.message || 'Password gagal diperbarui.','error'); }
+            return;
+        }
+        if (!(await verifyPasswordHash(old))) { toast('Password lama salah','error'); return; }
         const stateSnapshot = JSON.stringify(STATE);
         const salt = makeSecureSalt('us');
         STATE.user.userSalt = salt;
@@ -19590,6 +19553,10 @@ document.addEventListener('click',(e)=>{
     }
     if (target?.id === 'forgotResetSubmit' || target?.closest('#forgotResetSubmit')) {
         submitForgotPassword();
+        return;
+    }
+    if (target?.id === 'completeSupabasePasswordReset' || target?.closest('#completeSupabasePasswordReset')) {
+        completeComaPasswordRecovery();
         return;
     }
     if (target?.id === 'recoverPinBtn' || target?.closest('#recoverPinBtn')) { openPinRecoverySheet(); return; }
