@@ -8596,10 +8596,37 @@ async function getComaProfile(authUser) {
 }
 async function applyComaAuthUser(authUser, profile) {
     if (!authUser?.id || !authUser.email) throw new Error('Data pengguna Supabase tidak lengkap.');
-    const isSameLocalUser = Boolean(
-        STATE?.user && (STATE.user.supabaseUserId === authUser.id || STATE.user.id === authUser.id)
-    );
-    if (!isSameLocalUser) {
+    const client = requireComaSupabase();
+    const uid = authUser.id;
+    const legacyState = STATE && typeof STATE === 'object' ? JSON.parse(JSON.stringify(STATE)) : null;
+    const legacyMatchesUser = Boolean(legacyState?.user && (
+        legacyState.user.supabaseUserId === uid || legacyState.user.id === uid
+    ));
+    const legacyAIHistory = Array.isArray(COMA_AI_CONVERSATIONS) ? COMA_AI_CONVERSATIONS : [];
+
+    // Ambil snapshot milik UID ini. RLS memastikan akun lain tidak bisa membacanya.
+    const { data: remoteRow, error: remoteReadError } = await client
+        .from('user_app_state')
+        .select('user_id, state, schema_version')
+        .eq('user_id', uid)
+        .maybeSingle();
+    if (remoteReadError) throw new Error('Gagal memuat data akun dari server: ' + remoteReadError.message);
+
+    let isSameLocalUser = false;
+    if (remoteRow?.state && typeof remoteRow.state === 'object') {
+        const remoteOwner = remoteRow.state.user?.supabaseUserId || remoteRow.state.user?.id;
+        if (remoteOwner && remoteOwner !== uid) throw new Error('Pemilik data server tidak cocok. Data tidak dimuat demi keamanan.');
+        const restoredRemoteState = migrate(remoteRow.state);
+        if (!restoredRemoteState) throw new Error('Format data akun di server tidak valid.');
+        STATE = restoredRemoteState;
+        isSameLocalUser = true;
+    } else if (legacyMatchesUser) {
+        // Migrasi satu kali: hanya salin data lokal jika UID lama cocok persis.
+        STATE = migrate(legacyState) || createDefaultState();
+        isSameLocalUser = true;
+        console.info('COMA BANK: data lokal akun yang sama siap dimigrasikan ke Supabase.');
+    } else {
+        // Akun baru/perangkat baru tidak boleh mewarisi snapshot akun lain.
         const previousRevision = Math.max(0, Number(STATE?._rev) || 0);
         STATE = createDefaultState();
         STATE._rev = previousRevision;
@@ -8607,11 +8634,12 @@ async function applyComaAuthUser(authUser, profile) {
         STATE.demoAccounts = createDemoAccounts();
         STATE.accounts = [];
     }
+
     const metadata = authUser.user_metadata || {};
     STATE.user = {
         ...(isSameLocalUser ? STATE.user : {}),
-        id: authUser.id,
-        supabaseUserId: authUser.id,
+        id: uid,
+        supabaseUserId: uid,
         fullName: profile.full_name || metadata.full_name || 'Pengguna COMA BANK',
         username: profile.username || metadata.username || '',
         phone: profile.phone || metadata.phone || '',
@@ -8633,7 +8661,47 @@ async function applyComaAuthUser(authUser, profile) {
     STATE.settings = STATE.settings || {};
     STATE.settings.rememberMe = Boolean(comaRememberAuthSession);
     STATE.loggedIn = true;
-    if (!(await persistStateSafely())) throw new Error('Sesi berhasil, tetapi profil lokal gagal disimpan. Periksa penyimpanan browser.');
+
+    // Cache lokal dan riwayat AI dipisahkan berdasarkan UID.
+    ACTIVE_STORAGE_KEY = `${STORAGE_KEY}:${uid}`;
+    ACTIVE_COMA_AI_HISTORY_KEY = `${COMA_AI_HISTORY_KEY}:${uid}`;
+    lastKnownPersistedRevision = Math.max(0, Number(STATE._rev) || 0);
+    if (remoteRow?.state) {
+        COMA_AI_CONVERSATIONS = Array.isArray(STATE._comaAIConversations) ? STATE._comaAIConversations : [];
+    } else {
+        COMA_AI_CONVERSATIONS = legacyMatchesUser ? legacyAIHistory : [];
+        STATE._comaAIConversations = COMA_AI_CONVERSATIONS;
+    }
+    COMA_AI_CONVERSATIONS = COMA_AI_CONVERSATIONS
+        .filter(item => item && typeof item.id === 'string' && Array.isArray(item.messages))
+        .slice(0, COMA_AI_MAX_CONVERSATIONS);
+    COMA_AI_ACTIVE_CONVERSATION_ID = COMA_AI_CONVERSATIONS[0]?.id || null;
+    COMA_AI_MESSAGES = COMA_AI_ACTIVE_CONVERSATION_ID
+        ? (COMA_AI_CONVERSATIONS.find(item => item.id === COMA_AI_ACTIVE_CONVERSATION_ID)?.messages || []).map(message => ({...message}))
+        : [];
+    try { localStorage.setItem(ACTIVE_COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS)); }
+    catch (error) { console.warn('Cache riwayat AI akun tidak dapat disimpan:', error); }
+
+    if (!(await persistStateSafely())) throw new Error('Data akun gagal disimpan ke server. Periksa koneksi lalu coba lagi.');
+
+    // Setelah snapshot UID ini terverifikasi tersimpan di server, hapus salinan
+    // legacy global agar tidak dapat dipulihkan lagi setelah reset atau login akun lain.
+    if (legacyMatchesUser) {
+        try { localStorage.removeItem(STORAGE_KEY); } catch (error) {}
+        try { localStorage.removeItem(COMA_AI_HISTORY_KEY); } catch (error) {}
+        try {
+            const db = await openAppDatabase();
+            await new Promise((resolve, reject) => {
+                const tx = db.transaction(APP_DB_STORE, 'readwrite');
+                tx.objectStore(APP_DB_STORE).delete(STORAGE_KEY);
+                tx.oncomplete = resolve;
+                tx.onerror = () => reject(tx.error || new Error('Gagal membersihkan cache legacy'));
+                tx.onabort = () => reject(tx.error || new Error('Pembersihan cache legacy dibatalkan'));
+            });
+        } catch (error) {
+            console.warn('Cache legacy tidak dapat dibersihkan; data server tetap aman:', error);
+        }
+    }
 }
 
 /* ============================================================
@@ -8644,6 +8712,7 @@ async function applyComaAuthUser(authUser, profile) {
 
 /* ---------- CONSTANTS ---------- */
 const STORAGE_KEY = 'coma_bank_v1';
+let ACTIVE_STORAGE_KEY = STORAGE_KEY; // Berubah menjadi key khusus UID setelah autentikasi.
 const PIN_MAX_ATTEMPTS = 5;
 const APP = {
     name: 'COMA BANK',
@@ -9643,6 +9712,8 @@ const APP_DB_NAME = 'coma_bank_persistent_v2';
 const APP_DB_STORE = 'records';
 let appDbPromise = null;
 let appDbWriteQueue = Promise.resolve();
+let remoteStateWriteQueue = Promise.resolve();
+let lastRemotePersistError = null;
 let storageWarningShown = false;
 let lastPersistError = null;
 let lastSaveAccepted = false;
@@ -10136,7 +10207,7 @@ async function removeProfilePhoto() {
 
 function readLocalStateCandidate() {
     try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = localStorage.getItem(ACTIVE_STORAGE_KEY);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (!parsed || !parsed.user || typeof parsed.user !== 'object') return null;
@@ -10151,7 +10222,7 @@ async function readIndexedStateCandidate() {
     const db = await openAppDatabase();
     return await new Promise((resolve, reject) => {
         const tx = db.transaction(APP_DB_STORE, 'readonly');
-        const req = tx.objectStore(APP_DB_STORE).get(STORAGE_KEY);
+        const req = tx.objectStore(APP_DB_STORE).get(ACTIVE_STORAGE_KEY);
         req.onsuccess = () => {
             const record = req.result;
             if (!record?.snapshot) return resolve(null);
@@ -10208,6 +10279,28 @@ function scheduleStateConflictRecovery() {
     }, 0);
 }
 
+function queueRemoteStateSnapshot(snapshot) {
+    const uid = STATE?.user?.supabaseUserId || STATE?.user?.id;
+    if (!uid || !comaSupabaseClient) return Promise.resolve(false);
+    remoteStateWriteQueue = remoteStateWriteQueue.catch(() => {}).then(async () => {
+        const parsedState = JSON.parse(snapshot);
+        const { error } = await requireComaSupabase().from('user_app_state').upsert({
+            user_id: uid,
+            state: parsedState,
+            schema_version: 1,
+            updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+        if (error) throw new Error(error.message);
+        lastRemotePersistError = null;
+        return true;
+    }).catch(error => {
+        lastRemotePersistError = error;
+        console.error('Sinkronisasi data akun ke Supabase gagal:', error);
+        return false;
+    });
+    return remoteStateWriteQueue;
+}
+
 function saveState() {
     lastSaveAccepted = false;
     // Jangan menimpa database akun lama dengan state kosong sebelum registrasi.
@@ -10218,7 +10311,7 @@ function saveState() {
     // bukan menganggap database kosong (revisi 0) lalu menolak login selamanya.
     let diskRevision = Math.max(0,Number(lastKnownPersistedRevision)||0);
     try {
-        const diskRaw = localStorage.getItem(STORAGE_KEY);
+        const diskRaw = localStorage.getItem(ACTIVE_STORAGE_KEY);
         if (diskRaw) {
             const diskState = JSON.parse(diskRaw);
             diskRevision = Math.max(diskRevision,Math.max(0,Number(diskState?._rev)||0));
@@ -10239,6 +10332,9 @@ function saveState() {
     const stamp = Date.now();
     try {
         STATE._persistedAt = stamp;
+        if (typeof COMA_AI_CONVERSATIONS !== 'undefined' && Array.isArray(COMA_AI_CONVERSATIONS)) {
+            STATE._comaAIConversations = COMA_AI_CONVERSATIONS;
+        }
         snapshot = JSON.stringify(STATE);
     } catch (err) {
         lastSaveAccepted = false;
@@ -10251,9 +10347,10 @@ function saveState() {
         return false;
     }
 
+    const storageKey = ACTIVE_STORAGE_KEY;
     let localSaved = false;
     try {
-        localStorage.setItem(STORAGE_KEY, snapshot);
+        localStorage.setItem(storageKey, snapshot);
         localSaved = true;
         lastKnownPersistedRevision = STATE._rev;
     } catch (err) {
@@ -10266,7 +10363,7 @@ function saveState() {
         const db = await openAppDatabase();
         await new Promise((resolve, reject) => {
             const tx = db.transaction(APP_DB_STORE, 'readwrite');
-            tx.objectStore(APP_DB_STORE).put({key:STORAGE_KEY, snapshot, savedAt:stamp});
+            tx.objectStore(APP_DB_STORE).put({key:storageKey, snapshot, savedAt:stamp});
             tx.oncomplete = resolve;
             tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan database lokal'));
             tx.onabort = () => reject(tx.error || new Error('Penyimpanan database dibatalkan'));
@@ -10283,6 +10380,8 @@ function saveState() {
         }
         return false;
     });
+    // Sinkronisasi server berjalan berurutan agar snapshot lama tidak menimpa yang baru.
+    queueRemoteStateSnapshot(snapshot);
     return localSaved;
 }
 
@@ -10296,6 +10395,11 @@ async function persistStateSafely() {
     let indexedSaved = false;
     try { indexedSaved = await appDbWriteQueue; }
     catch (err) { console.warn('Antrean IndexedDB gagal:', err); }
+    const uid = STATE?.user?.supabaseUserId || STATE?.user?.id;
+    if (uid) {
+        const remoteSaved = await remoteStateWriteQueue;
+        return Boolean(remoteSaved);
+    }
     return Boolean(localSaved || indexedSaved);
 }
 function restoreStateSnapshot(snapshot) {
@@ -10313,7 +10417,7 @@ function restoreStateSnapshot(snapshot) {
 
 // Simpan snapshot sinkron terakhir saat aplikasi ditutup atau dipindah ke background.
 window.addEventListener('storage', event => {
-    if (event.key !== STORAGE_KEY || !event.newValue || isProcessing || stateConflictRecoveryPending) return;
+    if (event.key !== ACTIVE_STORAGE_KEY || !event.newValue || isProcessing || stateConflictRecoveryPending) return;
     scheduleStateConflictRecovery();
 });
 window.addEventListener('pagehide', () => {
@@ -11830,6 +11934,8 @@ async function init() {
     restoreGoldMarketCache();
     restoreHypeMarketCache();
     restoreBitcoinMarketCache();
+    ACTIVE_STORAGE_KEY = STORAGE_KEY;
+    ACTIVE_COMA_AI_HISTORY_KEY = COMA_AI_HISTORY_KEY;
     const restoredState = await loadPersistentState();
     STATE = restoredState || createDefaultState();
     try { await loadProfilePhotoFromStorage(); }
@@ -11860,7 +11966,7 @@ async function init() {
             if (window.location.hash.includes('type=recovery')) setTimeout(openComaPasswordRecoverySheet, 250);
         });
     }, 650);
-    // Identitas akun dan sesi dikelola Supabase Auth; saldo/transaksi tetap simulasi lokal.
+    // Identitas akun dikelola Supabase Auth; data simulasi disinkronkan per UID ke Supabase.
 }
 
 function showOnboardingIfNeeded(cb) {
@@ -17541,13 +17647,14 @@ PAGES.more = () => `
 const COMA_AI_API_URL = 'https://coma-ai-backend.dhafinponcol.workers.dev';
 const COMA_AI_MAX_MESSAGE_LENGTH = 1200;
 const COMA_AI_HISTORY_KEY = 'coma_ai_conversation_history_v1';
+let ACTIVE_COMA_AI_HISTORY_KEY = COMA_AI_HISTORY_KEY;
 const COMA_AI_MAX_CONVERSATIONS = 20;
 let COMA_AI_BUSY = false;
 let COMA_AI_ERROR = '';
 
 function loadComaAIHistory() {
     try {
-        const raw = localStorage.getItem(COMA_AI_HISTORY_KEY);
+        const raw = localStorage.getItem(ACTIVE_COMA_AI_HISTORY_KEY);
         if (!raw) return [];
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed)) return [];
@@ -17611,16 +17718,20 @@ function saveComaAIHistory() {
         .slice(0, COMA_AI_MAX_CONVERSATIONS);
 
     try {
-        localStorage.setItem(COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
+        localStorage.setItem(ACTIVE_COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
     } catch (error) {
         console.warn('COMA AI history storage is full; retrying with recent conversations only:', error);
         COMA_AI_CONVERSATIONS = COMA_AI_CONVERSATIONS.slice(0,10);
         try {
-            localStorage.setItem(COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
+            localStorage.setItem(ACTIVE_COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
         } catch (retryError) {
             console.warn('COMA AI history could not be saved:', retryError);
             toast('Riwayat tidak dapat disimpan. Ruang penyimpanan perangkat mungkin penuh.', 'warn');
         }
+    }
+    if (STATE?.user?.supabaseUserId) {
+        STATE._comaAIConversations = COMA_AI_CONVERSATIONS;
+        saveState();
     }
 }
 
@@ -17915,9 +18026,13 @@ document.addEventListener('click', event => {
             COMA_AI_ERROR = '';
         }
         try {
-            localStorage.setItem(COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
+            localStorage.setItem(ACTIVE_COMA_AI_HISTORY_KEY, JSON.stringify(COMA_AI_CONVERSATIONS));
         } catch (error) {
             console.warn('COMA AI history could not be updated:', error);
+        }
+        if (STATE?.user?.supabaseUserId) {
+            STATE._comaAIConversations = COMA_AI_CONVERSATIONS;
+            saveState();
         }
         renderComaAIConversation();
         return;
@@ -19053,17 +19168,30 @@ document.addEventListener('click', async (e) => {
                 await appDbWriteQueue.catch(error => {
                     console.warn('Antrean penyimpanan sebelum reset gagal:', error);
                 });
+                await remoteStateWriteQueue.catch(error => {
+                    console.warn('Antrean sinkronisasi sebelum reset gagal:', error);
+                });
+                const resetUid = STATE?.user?.supabaseUserId || STATE?.user?.id;
+                if (resetUid && comaSupabaseClient) {
+                    const { error: remoteDeleteError } = await requireComaSupabase()
+                        .from('user_app_state').delete().eq('user_id', resetUid);
+                    if (remoteDeleteError) throw new Error('Data server gagal direset: ' + remoteDeleteError.message);
+                }
 
                 const db = await openAppDatabase();
                 await new Promise((resolve,reject)=>{
                     const tx = db.transaction(APP_DB_STORE,'readwrite');
-                    tx.objectStore(APP_DB_STORE).delete(STORAGE_KEY);
+                    tx.objectStore(APP_DB_STORE).delete(ACTIVE_STORAGE_KEY);
                     tx.objectStore(APP_DB_STORE).delete(PROFILE_PHOTO_RECORD_KEY);
                     tx.oncomplete = resolve;
                     tx.onerror = () => reject(tx.error || new Error('Penghapusan data IndexedDB gagal'));
                     tx.onabort = () => reject(tx.error || new Error('Reset data dibatalkan'));
                 });
-                localStorage.removeItem(STORAGE_KEY);
+                localStorage.removeItem(ACTIVE_STORAGE_KEY);
+                localStorage.removeItem(ACTIVE_COMA_AI_HISTORY_KEY);
+                COMA_AI_CONVERSATIONS = [];
+                COMA_AI_ACTIVE_CONVERSATION_ID = null;
+                COMA_AI_MESSAGES = [];
                 profilePhotoBlob = null;
                 replaceProfilePhotoObjectUrl(null);
                 // Reset akun harus mengulang onboarding pada pembukaan berikutnya.
@@ -19075,6 +19203,8 @@ document.addEventListener('click', async (e) => {
                 lastSaveAccepted = false;
                 lastPersistError = null;
                 appDbWriteQueue = Promise.resolve();
+                remoteStateWriteQueue = Promise.resolve();
+                lastRemotePersistError = null;
 
                 STATE = createDefaultState();
                 STATE.demoAccounts = createDemoAccounts();
