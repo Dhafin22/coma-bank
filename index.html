@@ -10,7 +10,7 @@
     <meta name="referrer" content="strict-origin-when-cross-origin">
     <meta property="og:type" content="website">
     <meta property="og:locale" content="id_ID">
-    <meta property="og:title" content="COMA BANK — Simulasi Perbankan Digital">
+    <meta property="og:title" content="COMA BANK">
     <meta property="og:description" content="Prototipe simulasi perbankan digital. Seluruh saldo, rekening, dan transaksi bersifat virtual; bukan layanan bank atau keuangan nyata.">
     <meta name="twitter:card" content="summary">
     <style>
@@ -17694,7 +17694,10 @@ PAGES.more = () => `
    Never send PIN, OTP, password, card, or account data to the model.
    ============================================================ */
 const COMA_AI_API_URL = 'https://coma-ai-backend.dhafinponcol.workers.dev';
-const COMA_AI_MAX_MESSAGE_LENGTH = 1200;
+const COMA_AI_MAX_MESSAGE_LENGTH = 4000;
+const COMA_AI_CONTEXT_MESSAGE_LIMIT = 32;
+const COMA_AI_CONTEXT_CHAR_LIMIT = 26000;
+const COMA_AI_REQUEST_TIMEOUT_MS = 60000;
 const COMA_AI_HISTORY_KEY = 'coma_ai_conversation_history_v1';
 const COMA_AI_MAX_CONVERSATIONS = 20;
 let COMA_AI_BUSY = false;
@@ -17757,6 +17760,37 @@ function getComaAIConversationTitle(messages) {
     const firstMessage = messages.find(message => message.role === 'user')?.content || 'Percakapan baru';
     const cleanTitle = firstMessage.replace(/\s+/g,' ').trim();
     return cleanTitle.length > 48 ? `${cleanTitle.slice(0,47).trimEnd()}…` : cleanTitle;
+}
+
+function buildComaAIRequestMessages(messages) {
+    const source = Array.isArray(messages) ? messages : [];
+    const selected = [];
+    let totalChars = 0;
+
+    // Walk backwards so the newest user message and the closest context are
+    // always retained. The server accepts up to 33 messages and 28,000 chars.
+    for (let index = source.length - 1; index >= 0; index -= 1) {
+        if (selected.length >= COMA_AI_CONTEXT_MESSAGE_LIMIT) break;
+        const item = source[index];
+        if (!item || !['user', 'assistant'].includes(item.role) || typeof item.content !== 'string') continue;
+
+        let content = item.content.trim();
+        if (!content) continue;
+        if (content.length > COMA_AI_MAX_MESSAGE_LENGTH) content = content.slice(-COMA_AI_MAX_MESSAGE_LENGTH);
+
+        const remaining = COMA_AI_CONTEXT_CHAR_LIMIT - totalChars;
+        if (remaining <= 0) break;
+        if (content.length > remaining) {
+            // Never discard the latest message, even if an old transcript is large.
+            if (selected.length === 0) content = content.slice(-remaining);
+            else break;
+        }
+
+        selected.push({ role: item.role, content });
+        totalChars += content.length;
+    }
+
+    return selected.reverse();
 }
 
 function saveComaAIHistory() {
@@ -17835,12 +17869,12 @@ function renderComaAIMessagesHTML() {
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a7 7 0 00-7 7v2a7 7 0 0014 0v-2a7 7 0 00-7-7z"/><path d="M9 11h.01M15 11h.01M9 16h6"/></svg>
                 </div>
                 <strong>Ada yang bisa saya bantu?</strong>
-                <p>Tanyakan apa saja tentang COMA BANK, teknologi, produktivitas, atau pengetahuan umum.</p>
+                <p>Ngobrol bebas tentang apa saja—belajar, coding, sains, ide kreatif, pekerjaan, atau hal yang sedang kamu pikirkan.</p>
                 <div class="coma-ai-suggestions">
-                    <button type="button" data-coma-ai-prompt="Apa perbedaan tabungan dan deposito?">Apa perbedaan tabungan dan deposito?</button>
-                    <button type="button" data-coma-ai-prompt="Bantu saya membuat anggaran bulanan yang realistis.">Buat anggaran bulanan</button>
-                    <button type="button" data-coma-ai-prompt="Bagaimana cara menjaga keamanan mobile banking?">Keamanan mobile banking</button>
-                    <button type="button" data-coma-ai-prompt="Jelaskan konsep teknologi AI dengan contoh sederhana.">Pelajari teknologi AI</button>
+                    <button type="button" data-coma-ai-prompt="Aku lagi banyak pikiran. Temani aku ngobrol dan bantu urai satu per satu.">Temani aku ngobrol</button>
+                    <button type="button" data-coma-ai-prompt="Bantu debug kode JavaScript atau TypeScript. Tanyakan detail yang kamu perlukan.">Bantu debug kode</button>
+                    <button type="button" data-coma-ai-prompt="Jelaskan satu topik sains atau teknologi yang rumit dengan contoh sederhana.">Belajar hal baru</button>
+                    <button type="button" data-coma-ai-prompt="Ayo bahas ide menarik untuk proyek atau kegiatan kreatif.">Cari ide kreatif</button>
                 </div>
             </div>
         `;
@@ -17931,7 +17965,7 @@ PAGES['coma-ai'] = () => `
         <div id="comaAiMessages" class="coma-ai-messages" role="log" aria-live="polite" aria-relevant="additions text">${renderComaAIMessagesHTML()}</div>
         <div class="coma-ai-compose-wrap">
             <form id="comaAiForm" class="coma-ai-compose" autocomplete="off">
-                <textarea id="comaAiInput" maxlength="${COMA_AI_MAX_MESSAGE_LENGTH}" rows="1" aria-label="Tulis pesan untuk COMA AI" placeholder="Tanyakan apa saja..." required></textarea>
+                <textarea id="comaAiInput" maxlength="${COMA_AI_MAX_MESSAGE_LENGTH}" rows="1" aria-label="Tulis pesan untuk COMA AI" placeholder="Ngobrol atau tanyakan apa saja..." required></textarea>
                 <button type="submit" class="coma-ai-send" id="comaAiSend" aria-label="Kirim pesan">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
                 </button>
@@ -17967,7 +18001,7 @@ async function sendComaAIMessage() {
     const message = String(input.value || '').trim();
     if (!message) return;
     if (message.length > COMA_AI_MAX_MESSAGE_LENGTH) {
-        toast('Pesan maksimal 1.200 karakter.', 'warn');
+        toast('Pesan maksimal 4.000 karakter.', 'warn');
         return;
     }
 
@@ -17982,7 +18016,7 @@ async function sendComaAIMessage() {
     }
 
     COMA_AI_MESSAGES.push({role:'user', content:message});
-    COMA_AI_MESSAGES = COMA_AI_MESSAGES.slice(-20);
+    COMA_AI_MESSAGES = COMA_AI_MESSAGES.slice(-COMA_AI_CONTEXT_MESSAGE_LIMIT);
     COMA_AI_ERROR = '';
     COMA_AI_BUSY = true;
     input.value = '';
@@ -17991,12 +18025,12 @@ async function sendComaAIMessage() {
     renderComaAIConversation();
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 45000);
+    const timeoutId = setTimeout(() => controller.abort(), COMA_AI_REQUEST_TIMEOUT_MS);
     try {
         const response = await fetch(COMA_AI_API_URL, {
             method:'POST',
             headers:{'Content-Type':'application/json','Accept':'application/json'},
-            body:JSON.stringify({messages:COMA_AI_MESSAGES.slice(-200)}),
+            body:JSON.stringify({messages:buildComaAIRequestMessages(COMA_AI_MESSAGES)}),
             cache:'no-store',
             signal:controller.signal
         });
@@ -18010,7 +18044,7 @@ async function sendComaAIMessage() {
         }
 
         COMA_AI_MESSAGES.push({role:'assistant', content:data.reply.trim()});
-        COMA_AI_MESSAGES = COMA_AI_MESSAGES.slice(-20);
+        COMA_AI_MESSAGES = COMA_AI_MESSAGES.slice(-COMA_AI_CONTEXT_MESSAGE_LIMIT);
         saveComaAIHistory();
     } catch (error) {
         console.error('COMA AI chat request failed:', error);
@@ -21035,5 +21069,7 @@ window.closeSheet = closeSheet;
 })();
 
 </script>
+<!-- COMA AI chat -->
+<script src="chat.js" defer></script>
 </body>
 </html>
