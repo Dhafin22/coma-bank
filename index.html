@@ -10431,7 +10431,7 @@ function saveState() {
         console.warn('IndexedDB gagal menyimpan:', err);
         if (!localSaved && !storageWarningShown && typeof toast === 'function') {
             storageWarningShown = true;
-            toast('Penyimpanan perangkat tidak tersedia. Jangan tutup aplikasi sebelum membuat cadangan data.', 'error', 5500);
+            toast('Penyimpanan perangkat gagal. Pastikan koneksi internet aktif agar data dapat disinkronkan ke cloud.', 'error', 5500);
         }
         return false;
     });
@@ -17690,7 +17690,7 @@ PAGES.more = () => `
 /* ============================================================
    PAGE: COMA AI CHAT
    Chat uses the existing Cloudflare Worker endpoint. Conversation history
-   is stored locally on this device; it is not uploaded as a separate record.
+   is stored in the account snapshot in Supabase, with a device-local cache.
    Never send PIN, OTP, password, card, or account data to the model.
    ============================================================ */
 const COMA_AI_API_URL = 'https://coma-ai-backend.dhafinponcol.workers.dev';
@@ -17953,7 +17953,7 @@ PAGES['coma-ai'] = () => `
                 </button>
                 <div class="coma-ai-history-label">Terbaru</div>
                 <div class="coma-ai-history-list" id="comaAiHistoryList">${renderComaAIHistoryHTML()}</div>
-                <div class="coma-ai-history-foot">Riwayat disimpan di perangkat ini, bukan di akun server.</div>
+                <div class="coma-ai-history-foot">Riwayat percakapan terhubung ke akun COMA BANK dan disinkronkan ke cloud.</div>
             </aside>
         </div>
     </section>
