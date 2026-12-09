@@ -1,168 +1,490 @@
-// chat.js — COMA AI Frontend (Final Version)
-// Pastikan URL di bawah ini nanti diganti dengan URL Cloudflare Worker Anda
 
-const WORKER_URL = 'https://coma-ai.dhafinponcol.workers.dev/api/chat';
+/* ============================================================
+   COMA AI — LOCAL MARKDOWN RENDERER
+   Vanilla JavaScript | Tanpa CDN
+   ============================================================ */
 
-let currentConversationId = localStorage.getItem('coma_conv_id') || null;
-let isStreaming = false;
-let abortController = null;
+(function () {
+    'use strict';
 
-// --- 1. Ambil Token (Sesuaikan dengan sistem auth COMA BANK Anda) ---
-async function getAuthToken() {
-  // Jika Anda pakai Supabase:
-  if (window.supabase) {
-    const { data } = await window.supabase.auth.getSession();
-    return data?.session?.access_token || '';
-  }
-  // Fallback sementara untuk testing UI (jika belum ada auth)
-  return localStorage.getItem('coma_access_token') || 'dummy-token-untuk-testing';
-}
-
-// --- 2. Render Pesan ke Layar ---
-function appendMessage(role, text) {
-  const list = document.getElementById('aiMessages');
-  if (!list) return null;
-  const bubble = document.createElement('div');
-  bubble.className = `ai-msg ai-msg-${role}`;
-  bubble.textContent = text;
-  list.appendChild(bubble);
-  list.scrollTop = list.scrollHeight; // Auto scroll ke bawah
-  return bubble;
-}
-
-// --- 3. Kirim Pesan ke Worker ---
-async function sendMessage(text) {
-  if (isStreaming || !text.trim()) return;
-  
-  isStreaming = true;
-  abortController = new AbortController();
-
-  const input = document.getElementById('aiInput');
-  const sendBtn = document.getElementById('aiSend');
-  const stopBtn = document.getElementById('aiStop');
-
-  // Reset UI
-  if (input) input.value = '';
-  if (sendBtn) sendBtn.classList.add('hidden');
-  if (stopBtn) stopBtn.classList.remove('hidden');
-
-  // Tampilkan pesan user & loading AI
-  appendMessage('user', text);
-  const aiBubble = appendMessage('assistant', '...');
-
-  try {
-    const token = await getAuthToken();
-    
-    const res = await fetch(WORKER_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-      },
-      body: JSON.stringify({ conversationId: currentConversationId, message: text }),
-      signal: abortController.signal,
-    });
-
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Gagal terhubung ke server (HTTP ${res.status})`);
+    function escapeHTML(value) {
+        return String(value ?? '').replace(/[&<>"']/g, character => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        })[character]);
     }
 
-    // Simpan conversationId jika ini chat baru
-    const newConvId = res.headers.get('X-Conversation-Id');
-    if (newConvId && newConvId !== currentConversationId) {
-      currentConversationId = newConvId;
-      localStorage.setItem('coma_conv_id', newConvId);
+    function renderInlineMarkdown(value) {
+        let html = escapeHTML(value);
+        const codeParts = [];
+
+        html = html.replace(/`([^`\n]+)`/g, (_, code) => {
+            const token = `COMAAICODE${codeParts.length}TOKEN`;
+            codeParts.push(`<code>${code}</code>`);
+            return token;
+        });
+
+        html = html.replace(
+            /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+            (_, label, url) =>
+                `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+        );
+
+        html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+        html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
+        html = html.replace(/~~(.+?)~~/g, '<del>$1</del>');
+
+        html = html.replace(
+            /(^|[^*])\*([^*\n]+)\*(?!\*)/g,
+            '$1<em>$2</em>'
+        );
+
+        html = html.replace(
+            /(^|[^_])_([^_\n]+)_(?!_)/g,
+            '$1<em>$2</em>'
+        );
+
+        return html.replace(
+            /COMAAICODE(\d+)TOKEN/g,
+            (_, index) => codeParts[Number(index)] || ''
+        );
     }
 
-    // --- Proses Stream (SSE) ---
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    let acc = '';
-    if (aiBubble) aiBubble.textContent = ''; // Hapus teks '...'
+    function splitTableRow(line) {
+        let source = line.trim();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const data = line.slice(6).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const j = JSON.parse(data);
-          const delta = j.choices?.[0]?.delta?.content;
-          if (delta) {
-            acc += delta;
-            if (aiBubble) {
-              aiBubble.textContent = acc;
-              const list = document.getElementById('aiMessages');
-              if (list) list.scrollTop = list.scrollHeight;
+        if (source.startsWith('|')) source = source.slice(1);
+        if (source.endsWith('|')) source = source.slice(0, -1);
+
+        const cells = [];
+        let cell = '';
+        let escaped = false;
+
+        for (const character of source) {
+            if (character === '|' && !escaped) {
+                cells.push(cell.trim());
+                cell = '';
+                continue;
             }
-          }
-        } catch { /* Abaikan chunk yang belum lengkap */ }
-      }
+
+            if (character === '|' && escaped) {
+                cell = cell.slice(0, -1) + '|';
+                escaped = false;
+                continue;
+            }
+
+            cell += character;
+            escaped = character === '\\' && !escaped;
+
+            if (character !== '\\') escaped = false;
+        }
+
+        cells.push(cell.trim());
+        return cells;
     }
-    
-    if (aiBubble && !acc) aiBubble.textContent = '(Tidak ada balasan)';
-    
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      if (aiBubble) aiBubble.textContent = '(Dihentikan)';
-    } else {
-      if (aiBubble) aiBubble.textContent = `⚠️ Error: ${e.message}`;
+
+    function isTableDivider(cells) {
+        return cells.length > 0 &&
+            cells.every(cell => /^:?-{3,}:?$/.test(cell));
     }
-  } finally {
-    // Kembalikan UI ke keadaan normal
-    isStreaming = false;
-    abortController = null;
-    if (sendBtn) sendBtn.classList.remove('hidden');
-    if (stopBtn) stopBtn.classList.add('hidden');
-  }
-}
 
-// --- 4. Inisialisasi UI ---
-function initComaAI() {
-  const form = document.getElementById('aiForm');
-  const input = document.getElementById('aiInput');
-  const stopBtn = document.getElementById('aiStop');
-  const clearBtn = document.getElementById('btnClearAI');
-  
-  if (!form || !input) return;
+    function renderTable(rows) {
+        const headers = rows[0] || [];
+        const body = rows.slice(1);
 
-  // Event kirim pesan
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    sendMessage(input.value);
-  });
+        if (!headers.length) return '';
 
-  // Event tombol Stop
-  if (stopBtn) {
-    stopBtn.addEventListener('click', () => {
-      abortController?.abort();
-    });
-  }
+        let html =
+            '<div class="coma-ai-table-wrap"><table><thead><tr>';
 
-  // Event tombol Hapus Riwayat
-  if (clearBtn) {
-    clearBtn.addEventListener('click', () => {
-      if(confirm('Hapus riwayat percakapan ini?')) {
-        localStorage.removeItem('coma_conv_id');
-        const list = document.getElementById('aiMessages');
-        if (list) list.innerHTML = '<div class="ai-msg ai-msg-assistant">Halo! Saya COMA AI. Ada yang bisa saya bantu?</div>';
-        currentConversationId = null;
-      }
-    });
-  }
-}
+        for (const header of headers) {
+            html += `<th>${renderInlineMarkdown(header)}</th>`;
+        }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initComaAI);
-} else {
-  initComaAI();
-}
+        html += '</tr></thead><tbody>';
+
+        for (const row of body) {
+            html += '<tr>';
+
+            for (let index = 0; index < headers.length; index++) {
+                html += `<td>${renderInlineMarkdown(row[index] || '')}</td>`;
+            }
+
+            html += '</tr>';
+        }
+
+        return html + '</tbody></table></div>';
+    }
+
+    function renderComaAIMarkdown(markdown) {
+        const lines = String(markdown ?? '')
+            .replace(/\r\n?/g, '\n')
+            .split('\n');
+
+        const blocks = [];
+        let index = 0;
+
+        while (index < lines.length) {
+            const line = lines[index];
+
+            if (!line.trim()) {
+                index++;
+                continue;
+            }
+
+            // CODE BLOCK
+            const fence = line.match(/^\s*```([\w.+-]*)\s*$/);
+
+            if (fence) {
+                const language = fence[1];
+                const code = [];
+
+                index++;
+
+                while (
+                    index < lines.length &&
+                    !/^\s*```\s*$/.test(lines[index])
+                ) {
+                    code.push(lines[index]);
+                    index++;
+                }
+
+                if (index < lines.length) index++;
+
+                const languageClass = language
+                    ? ` class="language-${escapeHTML(language)}"`
+                    : '';
+
+                blocks.push(
+                    `<pre><code${languageClass}>${escapeHTML(code.join('\n'))}</code></pre>`
+                );
+
+                continue;
+            }
+
+            // HEADING
+            const heading = line.match(
+                /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/
+            );
+
+            if (heading) {
+                const level = heading[1].length;
+
+                blocks.push(
+                    `<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`
+                );
+
+                index++;
+                continue;
+            }
+
+            // HORIZONTAL RULE
+            if (/^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(line)) {
+                blocks.push('<hr>');
+                index++;
+                continue;
+            }
+
+            // MARKDOWN TABLE
+            if (
+                line.includes('|') &&
+                index + 1 < lines.length &&
+                lines[index + 1].includes('|')
+            ) {
+                const headers = splitTableRow(line);
+                const divider = splitTableRow(lines[index + 1]);
+
+                if (
+                    headers.length === divider.length &&
+                    isTableDivider(divider)
+                ) {
+                    const rows = [headers];
+                    index += 2;
+
+                    while (
+                        index < lines.length &&
+                        lines[index].includes('|') &&
+                        lines[index].trim()
+                    ) {
+                        rows.push(splitTableRow(lines[index]));
+                        index++;
+                    }
+
+                    blocks.push(renderTable(rows));
+                    continue;
+                }
+            }
+
+            // BLOCKQUOTE
+            if (/^\s*>/.test(line)) {
+                const quotes = [];
+
+                while (index < lines.length && /^\s*>/.test(lines[index])) {
+                    quotes.push(
+                        lines[index].replace(/^\s*>\s?/, '')
+                    );
+                    index++;
+                }
+
+                blocks.push(
+                    `<blockquote>${quotes.map(renderInlineMarkdown).join('<br>')}</blockquote>`
+                );
+
+                continue;
+            }
+
+            // UNORDERED LIST
+            if (/^\s*[-*+]\s+/.test(line)) {
+                const items = [];
+
+                while (
+                    index < lines.length &&
+                    /^\s*[-*+]\s+/.test(lines[index])
+                ) {
+                    items.push(
+                        lines[index].replace(/^\s*[-*+]\s+/, '')
+                    );
+                    index++;
+                }
+
+                blocks.push(
+                    `<ul>${items.map(item =>
+                        `<li>${renderInlineMarkdown(item)}</li>`
+                    ).join('')}</ul>`
+                );
+
+                continue;
+            }
+
+            // ORDERED LIST
+            if (/^\s*\d+[.)]\s+/.test(line)) {
+                const items = [];
+
+                while (
+                    index < lines.length &&
+                    /^\s*\d+[.)]\s+/.test(lines[index])
+                ) {
+                    items.push(
+                        lines[index].replace(/^\s*\d+[.)]\s+/, '')
+                    );
+                    index++;
+                }
+
+                blocks.push(
+                    `<ol>${items.map(item =>
+                        `<li>${renderInlineMarkdown(item)}</li>`
+                    ).join('')}</ol>`
+                );
+
+                continue;
+            }
+
+            // NORMAL PARAGRAPH
+            const paragraph = [];
+
+            while (
+                index < lines.length &&
+                lines[index].trim() &&
+                !/^\s{0,3}(#{1,6}\s|```|[-*+]\s|\d+[.)]\s|>)/.test(lines[index])
+            ) {
+                paragraph.push(lines[index]);
+                index++;
+            }
+
+            if (paragraph.length) {
+                blocks.push(
+                    `<p>${paragraph.map(renderInlineMarkdown).join('<br>')}</p>`
+                );
+            }
+        }
+
+        return blocks.join('\n');
+    }
+
+    // Copy teks Markdown asli, bukan HTML hasil render.
+    async function copyComaAIMarkdown(messageIndex, button) {
+        try {
+            const message = COMA_AI_MESSAGES[messageIndex];
+
+            if (!message || message.role !== 'assistant') {
+                throw new Error('Pesan tidak ditemukan.');
+            }
+
+            const source = message.content;
+
+            if (navigator.clipboard && window.isSecureContext) {
+                await navigator.clipboard.writeText(source);
+            } else {
+                const field = document.createElement('textarea');
+
+                field.value = source;
+                field.style.position = 'fixed';
+                field.style.opacity = '0';
+
+                document.body.appendChild(field);
+                field.select();
+
+                const copied = document.execCommand('copy');
+                field.remove();
+
+                if (!copied) throw new Error('Clipboard tidak tersedia.');
+            }
+
+            button.textContent = '✅ Tersalin';
+            button.disabled = true;
+
+            setTimeout(() => {
+                button.textContent = '📋 Salin';
+                button.disabled = false;
+            }, 1600);
+
+        } catch (error) {
+            console.error('COMA AI copy error:', error);
+            button.textContent = 'Gagal menyalin';
+        }
+    }
+
+    // Styling Markdown.
+    function installStyles() {
+        if (document.getElementById('coma-ai-markdown-local-style')) return;
+
+        const style = document.createElement('style');
+        style.id = 'coma-ai-markdown-local-style';
+
+        style.textContent = `
+            .coma-ai-markdown {
+                white-space:normal;
+                overflow-wrap:anywhere;
+            }
+
+            .coma-ai-markdown p {
+                margin:0 0 10px;
+            }
+
+            .coma-ai-markdown p:last-child {
+                margin-bottom:0;
+            }
+
+            .coma-ai-markdown h1,
+            .coma-ai-markdown h2,
+            .coma-ai-markdown h3,
+            .coma-ai-markdown h4 {
+                margin:16px 0 8px;
+                line-height:1.35;
+                font-weight:750;
+            }
+
+            .coma-ai-markdown h1 { font-size:1.35em; }
+            .coma-ai-markdown h2 { font-size:1.22em; }
+            .coma-ai-markdown h3 { font-size:1.1em; }
+
+            .coma-ai-markdown ul,
+            .coma-ai-markdown ol {
+                margin:8px 0 12px;
+                padding-left:24px;
+            }
+
+            .coma-ai-markdown li {
+                margin:4px 0;
+            }
+
+            .coma-ai-markdown blockquote {
+                margin:10px 0;
+                padding:3px 0 3px 12px;
+                border-left:3px solid #9BB7E8;
+                color:#596579;
+            }
+
+            .coma-ai-markdown .coma-ai-table-wrap {
+                max-width:100%;
+                overflow-x:auto;
+                margin:12px 0;
+                border:1px solid #E5EAF2;
+                border-radius:10px;
+            }
+
+            .coma-ai-markdown table {
+                width:100%;
+                border-collapse:collapse;
+                font-size:.94em;
+            }
+
+            .coma-ai-markdown th,
+            .coma-ai-markdown td {
+                padding:9px 11px;
+                text-align:left;
+                vertical-align:top;
+                border-bottom:1px solid #E5EAF2;
+            }
+
+            .coma-ai-markdown th {
+                background:#F3F6FC;
+                font-weight:700;
+            }
+
+            .coma-ai-markdown pre {
+                max-width:100%;
+                overflow:auto;
+                margin:10px 0;
+                padding:13px;
+                border-radius:10px;
+                background:#101B31;
+                color:#F4F7FC;
+                white-space:pre;
+            }
+
+            .coma-ai-markdown pre code {
+                padding:0;
+                background:transparent;
+                color:inherit;
+            }
+
+            .coma-ai-markdown code {
+                padding:2px 5px;
+                border-radius:5px;
+                background:#EDF1F7;
+                color:#26364F;
+                font-family:monospace;
+                font-size:.92em;
+            }
+
+            .coma-ai-markdown hr {
+                border:0;
+                border-top:1px solid #E5EAF2;
+                margin:14px 0;
+            }
+
+            .coma-ai-markdown a {
+                color:#2563EB;
+                text-decoration:underline;
+            }
+
+            .coma-ai-copy {
+                display:block;
+                margin-top:10px;
+                padding:5px 0;
+                border:0;
+                background:transparent;
+                color:#7B8492;
+                font-size:11px;
+                font-weight:600;
+                font-family:inherit;
+                cursor:pointer;
+            }
+
+            .coma-ai-copy:hover {
+                color:#2563EB;
+            }
+        `;
+
+        document.head.appendChild(style);
+    }
+
+    window.renderComaAIMarkdown = renderComaAIMarkdown;
+    window.copyComaAIMarkdown = copyComaAIMarkdown;
+
+    installStyles();
+})();
